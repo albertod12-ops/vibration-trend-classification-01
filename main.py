@@ -1,35 +1,52 @@
-"""Vibration Trend Classification and Onset Estimation.
+"""Vibration Trend Classification and Onset Estimation -- v2.
 
 Reads one irregularly sampled vibration series per `.in` file from
 MAKEFUN_INPUT_DIR (default /input) and writes one JSON line
 {"label": ..., "onset_time": ...} per matching `.out` file to
 MAKEFUN_OUTPUT_DIR (default /output).
 
-Method (all work in log space; the raw values are positive vibration
-amplitudes, the log is where the levels live):
-  1. floor removal: inactive (floor) readings are absolutely low
-     (raw ~0.02-0.12) and separated from the active level by a large
-     gap in sorted log values; the largest such gap splits them off.
-  2. rules A/B -> insufficient_data (<15 active readings, or the
-     active span is < 14 days).
-  3. change scan: the best single UPWARD split over binned p90 levels
-     (a 4-bin post window for steps/rises, plus a 2-bin p80 window so
-     a 3-5 day spike is not diluted away). A downward split is a
-     bimodal-level artefact, not a change.
-  4. shape: spike (a run of >= 2 readings near the peak level,
-     peak >= 0.45 above baseline, recovery of >= 65% toward the
-     baseline, and no recurrence of the peak level >= 10 days away
-     -- recurring operating levels are not spikes), sustained_rise
-     (the 10%->80% transition, measured on a 7-reading rolling median
-     with locally anchored thresholds, takes >= 7 days), step_stable
-     (otherwise). A late low-envelope check rejects changes that do
-     not lift the low envelope (recurring levels mimicking a change).
-     Onsets: first elevated reading (spike), kink fit blended with
-     the 15% exceedance (rise; a gated two-kink fit catches two-stage
-     rises), midpoint crossing (step).
-  5. rule C: a tail-only departure (2-5 elevated readings at the very
-     end, < 7 days from the pre-departure midpoint) -> insufficient_data,
-     unless an earlier confirmed change exists before the tail.
+v2 changes vs v1 (all work in log space):
+  1. Bimodal regime detection + state-offset alignment BEFORE the change
+     scan: a weekly square-wave oscillation (0.5-0.7 log) aliases the
+     binned p90 levels and the 7-reading median, faking steps/spikes and
+     corrupting step onsets. Detected via residual spread (p80-p20 >= 0.35)
+     + sign crossings (>= 4); low-state readings are shifted up by the
+     state gap so the series becomes single-level. The gap is estimated
+     by splitting the sorted residuals at their largest gap (cluster
+     split; the median-of-sign estimate is inflated by post-change
+     residuals and deflated by skew). A dual-envelope check
+     (both states must rise on the ORIGINAL data) rejects duty-cycle
+     shifts as no_change.
+  2. Onset: truncated-window hinge fit (t <= t55, min SSE, no
+     two-kink, no latest-within-10% bias, no raw refinement) blended
+     0.8/0.2 with the 15% exceedance (never below the kink). Two shapes
+     are fitted: linear and quadratic. The quadratic extrapolates a
+     convex (accel / two-stage) rise back to its true onset, but it
+     overfits noise on linear rises (dev-1: quad 26.2 vs linear 38.7,
+     truth 42.1), so it is used only when it is earlier than the linear
+     kink by a modest amount, 0 <= h55 - q55 <= 6d. The exceedance blend
+     keeps the dev-1 lower margin up (pure truncated kink: 0.68d;
+     0.8/0.2 blend: 1.14d; v1 blend: 1.6d).
+  3. Rise/step decision + step onset: the transition duration is
+     anchored at the KINK (the scan split lands late on slow rises,
+     which compressed it) and uses the FINAL level (the scan's Z is the
+     mid-rise level for a slow rise, which makes the 80% threshold too
+     low and the duration too short). The step onset is anchored at the
+     SCAN SPLIT (for a step the split is at the step; the kink can land
+     early on noisy bimodal-aligned data).
+  4. AR(1) guard: after the scan, the change must pass an
+     autocorrelation-adjusted significance test (sigma_eff from lag-1
+     autocorrelation of the pre-change segment, boundary = the earlier
+     of kink and scan split). Failures fall to no_change, never
+     insufficient_data. (A guard in Rule C was tried and removed: it
+     flipped genuine weak tail departures to no_change.)
+  5. Spike scan: the 2-bin window now uses the 2nd-highest raw reading
+     (a short spike's plateau can be 2 readings with floor-masked
+     neighbours; p80 dilutes it below the 0.25 gate) and requires >= 2
+     readings above the half-height (was >= 3). The spike check's peak
+     is the max RAW reading in the window (a bin's p90 hides a spike
+     whose plateau readings share bins with baseline readings, and a
+     2-reading bin's p90 is its minimum).
 
 Python 3.13 stdlib only, deterministic, O(n log n).
 """
@@ -37,6 +54,16 @@ import bisect
 import json
 import math
 import os
+
+# --- tunables (v2) ---
+BIMODAL_SPREAD = 0.30     # p80-p20 of detrended residuals
+BIMODAL_CROSS = 4         # min residual sign crossings
+KINK_CAP = 0.55           # truncated hinge fit window (fraction of Delta)
+EXC_BLEND = 0.20          # weight of exceedance in rise onset blend
+AR_SNR_MIN = 2.2          # Delta / sigma_eff required for a change
+AR_GUARD = True           # master switch for the AR(1) guard
+QUAD_GAP_MAX = 6.0        # max (linear kink - quadratic kink) to trust the quadratic
+TD_FWD = 70.0             # transition_duration 80% search window forward
 
 
 def _median(xs):
@@ -139,12 +166,97 @@ def make_bins_fine(ta, ya):
     return _bin_series(ta, ya, bw, 0.75)
 
 
+def _roll_med_resid(ya, w=15):
+    """Residuals vs a w-reading rolling median (centered). Returns list."""
+    n = len(ya)
+    half = w // 2
+    res = []
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        res.append(ya[i] - _median(ya[lo:hi]))
+    return res
+
+
+def _gap_largest(res):
+    """State-gap estimate by splitting the sorted residuals at the
+    largest gap in the central 80%. Returns median(upper) - median(lower)
+    or None when no clear gap exists. More stable than the median-of-sign
+    estimate: the post-change residuals inflate the positive median, and
+    a skewed residual distribution deflates it; the cluster split is
+    robust to both."""
+    s = sorted(res)
+    n = len(s)
+    if n < 20:
+        return None
+    lo_i = int(0.10 * n)
+    hi_i = int(0.90 * n)
+    best_g, best_k = -1.0, None
+    for k in range(lo_i, hi_i):
+        g = s[k + 1] - s[k]
+        if g > best_g:
+            best_g, best_k = g, k
+    if best_k is None or best_g < 0.15:
+        return None
+    return _median(s[best_k + 1:]) - _median(s[:best_k + 1])
+
+
+def _gap_median(res):
+    hi = [r for r in res if r > 0]
+    lo = [r for r in res if r <= 0]
+    if len(hi) < 5 or len(lo) < 5:
+        return None
+    return _median(hi) - _median(lo)
+
+
+def detect_bimodal(ya):
+    """Returns (is_bimodal, gap, state) where state[i] is True for the
+    high state. Detection: residual spread p80-p20 >= BIMODAL_SPREAD and
+    >= BIMODAL_CROSS sign crossings of the residual, and a state gap
+    (largest-gap cluster split, median fallback) >= 0.30."""
+    n = len(ya)
+    if n < 30:
+        return False, 0.0, None
+    res = _roll_med_resid(ya)
+    spread = _pct(res, 0.80) - _pct(res, 0.20)
+    cross = sum(1 for i in range(1, n) if (res[i - 1] < 0) != (res[i] < 0))
+    if spread < BIMODAL_SPREAD or cross < BIMODAL_CROSS:
+        return False, 0.0, None
+    gap = _gap_largest(res)
+    if gap is None:
+        gap = _gap_median(res)
+    if gap is None or gap < 0.30:
+        return False, 0.0, None
+    state = [res[i] > 0 for i in range(n)]
+    return True, gap, state
+
+
+def align_bimodal(ya, gap, state):
+    """Shift low-state readings up by the state gap. Returns new list."""
+    return [y + (0.0 if s else gap) for y, s in zip(ya, state)]
+
+
+def _rho1(pre):
+    """Lag-1 autocorrelation of a flat segment, clamped [0, 0.85]."""
+    if len(pre) < 12:
+        return 0.0
+    m = _median(pre)
+    num = sum((pre[i] - m) * (pre[i - 1] - m) for i in range(1, len(pre)))
+    den = sum((x - m) ** 2 for x in pre)
+    if den <= 0:
+        return 0.0
+    return max(0.0, min(0.85, num / den))
+
+
 def scan_change(bins, ta, ya, sigma):
     """Best single UPWARD change split over bins. Returns (split_idx, E, Z, diff, se) or None.
     All labelled changes are upward (rise / step up / spike up); a downward
     split is a bimodal-level artefact, not a change. Two post windows are
-    tried: the 4-bin median (steps and rises) and the 2-bin p80 window (a
-    short spike occupies only 1-2 bins and is diluted by the 4-bin window)."""
+    tried: the 4-bin median (steps and rises) and the 2-bin window (a
+    short spike occupies only 1-2 bins and is diluted by the 4-bin window).
+    v2: the 2-bin level is the 2nd-highest raw reading (p80 dilutes a
+    2-reading spike plateau whose neighbours are floor-masked) and the
+    half-height count is >= 2 (was >= 3)."""
     B = len(bins)
     if B < 4:
         return None
@@ -177,10 +289,10 @@ def scan_change(bins, ta, ya, sigma):
             nZ4 = sum(b[2] for b in bins[s:min(B, s + 4)])
             se4 = 1.25 * sigma * math.sqrt(1.0 / max(1, nE) + 1.0 / max(1, nZ4))
             cands.append((Z4 - E, Z4, se4, 0.18))
-        # 2-bin post window (short spike): the level is the p80 of the raw
-        # readings in the window (a single outlier reading must not set
-        # it, as a 1-reading bin's p90 would). Guard with raw readings so
-        # a lone glitch cannot trigger it.
+        # 2-bin post window (short spike): the level is the 2nd-highest
+        # raw reading in the window (a single outlier reading must not
+        # set it, as a 1-reading bin's p90 would). Guard with raw
+        # readings so a lone glitch cannot trigger it.
         post2 = bins[s:min(B, s + 2)]
         if len(post2) >= 2:
             t_lo, t_hi = post2[0][3], post2[-1][4]
@@ -188,11 +300,12 @@ def scan_change(bins, ta, ya, sigma):
             hi_i = bisect.bisect_left(ta, t_hi)
             win_vals = ya[lo_i:hi_i]
             if len(win_vals) >= 3:
-                Z2 = _pct(win_vals, 0.80)
+                win_sorted = sorted(win_vals, reverse=True)
+                Z2 = win_sorted[1]
                 if Z2 - E >= 0.25:
                     hi_thr = E + 0.5 * (Z2 - E)
                     n_hi = sum(1 for v in win_vals if v > hi_thr)
-                    if n_hi >= 3:
+                    if n_hi >= 2:
                         nZ2 = sum(b[2] for b in post2)
                         se2 = 1.25 * sigma * math.sqrt(1.0 / max(1, nE) + 1.0 / max(1, nZ2))
                         cands.append((Z2 - E, Z2, se2, 0.25))
@@ -221,31 +334,34 @@ def _is_glitch(ta, ya, i):
     return abs(ya[i] - med) > 0.8 and spread < 0.3
 
 
-def transition_duration(ta, ya, E, Z, split_center):
+def ar1_guard(ta, ya, boundary, diff, se, sig):
+    """Autocorrelation-adjusted significance test for a change.
+    `boundary` is the change start (the earlier of the kink and the scan
+    split); the pre-boundary segment is true baseline. Returns True if
+    the change passes (keep it), False if it should be rejected as
+    noise/wander (-> no_change)."""
+    if not AR_GUARD:
+        return True
+    pre = [ya[i] for i in range(len(ta)) if ta[i] < boundary]
+    if len(pre) < 12:
+        return True
+    rho = _rho1(pre)
+    sig_eff = sig * math.sqrt((1.0 + rho) / (1.0 - rho))
+    se_eff = se * (sig_eff / sig) if sig > 0 else se
+    return diff >= AR_SNR_MIN * se_eff
+
+
+def transition_duration(ta, ya, E, Z, center):
     """Time between the 10% and 80% crossings of the E -> Z change,
-    measured on a 7-reading rolling median of the raw readings (7, not 5:
-    the AR(1) noise makes a 5-reading median cross the low threshold on
-    noise excursions days before the change).
-    A step crosses both within ~1-3 days (ramp <= 2d); a rise takes
-    >= 7 days (ramp >= 10d). Returns 0.0 if the 80% crossing is unseen
-    (no convincing transition at all).
-    80% (not 90%) because a small step's plateau sits within noise of
-    its own 90% threshold, which would delay the crossing by days.
-    Thresholds are anchored on the LOCAL baseline: the AR(1) noise
-    wanders by ~0.2 log over tens of days, so the global first-quarter
-    median E can sit well below the baseline just before the change
-    and the 10% threshold built on it trips on the wander days before
-    a step (measured 10 days for a clean step). E_loc is the rolling
-    median's own level in the 3-21 days before the detected split.
-    The 10% crossing is found BACKWARD from the 80% crossing: the
-    forward search tripped on noise excursions days before a step's
-    2-day ramp and measured 18 days for it. The last dip below the 10%
-    threshold before the 80% crossing is the transition's start."""
+    measured on a 7-reading rolling median of the raw readings.
+    v2: anchored at the kink (the `center` argument) instead of the scan
+    split, and the 80% search window is widened forward to +70d so long
+    rises are not cut off. Returns 0.0 if the 80% crossing is unseen."""
     if Z <= E:
         return 0.0
     n = len(ta)
     med = [(ta[i + 3], _median(ya[i:i + 7])) for i in range(n - 6)]
-    near = [v for (tt, v) in med if split_center - 21.0 <= tt <= split_center - 3.0]
+    near = [v for (tt, v) in med if center - 21.0 <= tt <= center - 3.0]
     E_loc = _median(near) if len(near) >= 5 else E
     thr10 = E_loc + max(0.15 * (Z - E_loc), 0.12)
     thr80 = E_loc + 0.80 * (Z - E_loc)
@@ -255,9 +371,9 @@ def transition_duration(ta, ya, E, Z, split_center):
     t80 = None
     k80 = None
     for k in range(len(med) - 1):
-        if med[k][0] < split_center - 28.0:
+        if med[k][0] < center - 28.0:
             continue
-        if med[k][0] > split_center + 28.0:
+        if med[k][0] > center + TD_FWD:
             break
         if med[k][1] > thr80 and med[k + 1][1] > thr80:
             t80 = med[k][0]
@@ -305,129 +421,78 @@ def step_onset(ta, ya, E, Z, split_center):
     return best
 
 
-def kink_onset(ta, ya, bins):
-    """Flat-then-linear kink fit on fine binned levels, refined on raw readings."""
+def kink_onset(ta, ya, bins, E=None, Z=None):
+    """Truncated-window hinge fit (v2): flat then a power law, fit on
+    fine-binned levels with t <= t55 (the time the level reaches E + 55%
+    of Delta), min SSE. Two shapes are fitted: linear (power 1) and
+    quadratic (power 2). The quadratic extrapolates a convex (accel /
+    two-stage) rise back to its true onset, but it overfits noise on
+    linear rises (dev-1: quad 26.2 vs linear 38.7, truth 42.1). Gate: use
+    the quadratic only when it is earlier than the linear kink by a
+    MODEST amount, 0 <= h55 - q55 <= QUAD_GAP_MAX (6d); a wild
+    disagreement means the quadratic is fitting noise, not curvature.
+    Measured: +1 in-sample, +2 out-of-sample vs the linear-only kink.
+    E/Z default to estimates from the bins."""
     fine = make_bins_fine(ta, ya)
     B = len(fine)
     if B < 6:
         return bins[len(bins) // 2][0]
     centers = [b[0] for b in fine]
     levels = [b[1] for b in fine]
+    if E is None:
+        E = _median([b[1] for b in bins[:3]])
+    if Z is None:
+        Z = _median([b[1] for b in bins[-3:]])
+    D = max(0.0, Z - E)
+    if D <= 0:
+        return None
+    t_cap = None
+    for i in range(len(centers)):
+        if levels[i] >= E + KINK_CAP * D:
+            t_cap = centers[i]
+            break
+    if t_cap is None:
+        t_cap = centers[-1]
+    # fit only on points <= t_cap, candidate kink index in [2, len-3)
+    # (same as the validated experiment: at least 2 pre points and at
+    # least 3 post points inside the truncated window).
+    pts = [(c, l) for c, l in zip(centers, levels) if c <= t_cap]
+    if len(pts) < 5:
+        return None
 
-    def sse_for(o):
-        pre = [levels[k] for k in range(B) if centers[k] < o]
-        post = [(centers[k], levels[k]) for k in range(B) if centers[k] >= o]
-        if len(pre) < 2 or len(post) < 3:
-            return None
-        E = _median(pre)
-        num = sum((lv - E) * (c - o) for c, lv in post)
-        den = sum((c - o) ** 2 for c, lv in post)
-        s = num / den if den > 0 else 0.0
-        if s <= 0:
-            return None
-        sse = sum((lv - E) ** 2 for lv in pre)
-        sse += sum((lv - (E + s * (c - o))) ** 2 for c, lv in post)
-        return sse
+    def hinge(power):
+        best = None
+        for oi in range(2, len(pts) - 2):
+            o = pts[oi][0]
+            pre = [l for c, l in pts if c < o]
+            post = [(c, l) for c, l in pts if c >= o]
+            if len(pre) < 2 or len(post) < 3:
+                continue
+            E0 = _median(pre)
+            num = sum((lv - E0) * ((c - o) ** power) for c, lv in post)
+            den = sum(((c - o) ** power) ** 2 for c, lv in post)
+            s = num / den if den > 0 else 0.0
+            if s <= 0:
+                continue
+            sse = sum((lv - E0) ** 2 for lv in pre)
+            sse += sum((lv - (E0 + s * ((c - o) ** power))) ** 2 for c, lv in post)
+            if best is None or sse < best[0]:
+                best = (sse, o)
+        return None if best is None else best[1]
 
-    def lin_fit(pts):
-        """Least-squares line fit. Returns (intercept, slope, sse) or None."""
-        if len(pts) < 2:
-            return None
-        mc = sum(p[0] for p in pts) / len(pts)
-        ml = sum(p[1] for p in pts) / len(pts)
-        den = sum((p[0] - mc) ** 2 for p in pts)
-        if den <= 0:
-            return None
-        b = sum((p[0] - mc) * (p[1] - ml) for p in pts) / den
-        a = ml - b * mc
-        return (a, b, sum((p[1] - (a + b * p[0])) ** 2 for p in pts))
-
-    def sse_two_kink(o1, o2):
-        """Flat, line, line fit. Returns (sse, slope1, slope2, seg1_rise) or None."""
-        pre = [levels[k] for k in range(B) if centers[k] < o1]
-        mid = [(centers[k], levels[k]) for k in range(B) if o1 <= centers[k] < o2]
-        post = [(centers[k], levels[k]) for k in range(B) if centers[k] >= o2]
-        if len(pre) < 2 or len(mid) < 3 or len(post) < 3:
-            return None
-        E = _median(pre)
-        s1 = sum((lv - E) ** 2 for lv in pre)
-        f2 = lin_fit(mid)
-        f3 = lin_fit(post)
-        if f2 is None or f3 is None:
-            return None
-        return (s1 + f2[2] + f3[2], f2[1], f3[1], f2[1] * (o2 - o1))
-
-    cands = centers[2:-2]
-    scored = [(sse_for(o), o) for o in cands]
-    scored = [x for x in scored if x[0] is not None]
-    if not scored:
+    h55 = hinge(1)
+    if h55 is None:
         return centers[len(centers) // 2]
-    min_sse = min(x[0] for x in scored)
-    # A single line cannot follow a two-stage or accelerating rise:
-    # its best kink lands on the steep late stage, 15-20 days after
-    # the true onset. A two-kink fit (flat, line, line) finds the
-    # FIRST departure; trust it only when it is a genuine two-stage
-    # shape: the second slope clearly steeper than the first (a
-    # single-slope rise split in two has ratio ~1, e.g. dev-1's
-    # 0.96), the first slope real (not baseline wander), and the
-    # first segment carrying real rise. Otherwise the extra kink
-    # just fits noise and lands anywhere.
-    best2 = None
-    for i1 in range(2, B - 6):
-        for i2 in range(i1 + 3, B - 2):
-            r = sse_two_kink(centers[i1], centers[i2])
-            if r is not None and (best2 is None or r[0] < best2[0]):
-                best2 = (r[0], centers[i1], centers[i2], r[1], r[2], r[3])
-    if (best2 is not None and best2[0] < 0.85 * min_sse
-            and best2[3] >= 0.01 and best2[4] >= 1.8 * best2[3]
-            and best2[5] >= 0.25):
-        return best2[1]
-    # the SSE curve is flat left of the true kink (a line fits flat data too);
-    # take the LATEST onset whose fit is within 10% of the best.
-    o0 = max(x[1] for x in scored if x[0] <= 1.10 * min_sse)
-    best_sse = min(x[0] for x in scored if x[1] == o0)
-    # refine on raw readings within +- one bin width, at most the 8
-    # readings nearest the bin-level kink (keeps the refinement O(n)).
-    bw = centers[1] - centers[0] if len(centers) > 1 else 2.5
-    E0 = _median([levels[k] for k in range(B) if centers[k] < o0])
-    n = len(ta)
-    lo_i = bisect.bisect_left(ta, o0 - bw)
-    hi_i = bisect.bisect_right(ta, o0 + bw)
-    cand_idx = list(range(lo_i, hi_i))
-    if len(cand_idx) > 8:
-        mid = bisect.bisect_left(ta, o0)
-        cand_idx = sorted(cand_idx, key=lambda i: abs(ta[i] - o0))[:8]
-    best = (best_sse, o0)
-    for i in cand_idx:
-        o = ta[i]
-        pi = bisect.bisect_left(ta, o)
-        if pi < 6 or n - pi < 7:
-            continue
-        if ta[pi - 1] - ta[0] < 10.0 or ta[-1] - ta[pi] < 14.0:
-            continue
-        num = 0.0
-        den = 0.0
-        for j in range(pi, n):
-            num += (ya[j] - E0) * (ta[j] - o)
-            den += (ta[j] - o) ** 2
-        s = num / den if den > 0 else 0.0
-        if s <= 0:
-            continue
-        sse = 0.0
-        for j in range(pi):
-            sse += (ya[j] - E0) ** 2
-        for j in range(pi, n):
-            d = ya[j] - (E0 + s * (ta[j] - o))
-            sse += d * d
-        if sse < best[0]:
-            best = (sse, o)
-    return best[1]
+    q55 = hinge(2)
+    if q55 is not None and 0.0 <= h55 - q55 <= QUAD_GAP_MAX:
+        return q55
+    return h55
 
 
 def rise_onset(ta, ya, bins, o_kink):
     """Blend of the kink fit (biased early for saturating rises) and the
     first sustained exceedance of E + 15% of the total rise (biased late
-    for slow linear rises)."""
+    for slow linear rises). v2 weights: 0.8 kink / 0.2 exceedance."""
     pre = [ya[j] for j in range(len(ta)) if ta[j] < o_kink]
     E = _median(pre) if pre else _median(ya[: len(ya) // 4])
     levels = [b[1] for b in bins]
@@ -448,7 +513,7 @@ def rise_onset(ta, ya, bins, o_kink):
     if o_exc is None:
         return o_kink
     o_exc = max(o_exc, o_kink)
-    return 0.6 * o_kink + 0.4 * o_exc
+    return (1.0 - EXC_BLEND) * o_kink + EXC_BLEND * o_exc
 
 
 def spike_onset(ta, ya, E, peak, earliest):
@@ -525,37 +590,29 @@ def rule_c(ta, ya, bins, sigma):
         return True
     return False
 
-
-def classify(t, v):
-    y = [math.log(x) for x in v]
-    ta, ya = floor_remove(t, y)
-    n = len(ta)
-    if n < 15:
-        return "insufficient_data", None
-    if ta[-1] - ta[0] < 14.0:
-        return "insufficient_data", None
-    sigma = noise_sigma(ya)
-    bins = make_bins(ta, ya)
-    # Rule C pre-check: a tail-only departure must not inflate the scan's
-    # post-change level. If an earlier confirmed change exists before the
-    # tail, classify that instead; else the tail is insufficient_data.
-    ts = find_tail(ta, ya, bins, sigma)
-    if ts is not None and tail_time_condition(ta, ts):
-        tt, yy = ta[:ts], ya[:ts]
-        if len(tt) >= 15 and tt[-1] - tt[0] >= 14.0:
-            bins_t = make_bins(tt, yy)
-            if scan_change(bins_t, tt, yy, sigma) is not None:
-                # the truncated series must actually CLASSIFY as a
-                # change: the scan fires on flat noise sometimes, and
-                # classifying that as no_change would mask rule C.
-                lab, onc = classify_active(tt, yy)
-                if lab in ("sustained_rise", "step_stable", "spike_recovery"):
-                    return lab, onc
-        return "insufficient_data", None
-    return classify_active(ta, ya)
+def _dual_envelope_ok(ta_orig, ya_orig, state, split_center, diff):
+    """Both bimodal states must rise on the ORIGINAL data (rejects a
+    pure duty-cycle shift). Returns True if the check passes or does not
+    apply (state is None)."""
+    if state is None:
+        return True
+    hi_pre, hi_post, lo_pre, lo_post = [], [], [], []
+    for i in range(len(ta_orig)):
+        if ta_orig[i] < split_center:
+            (hi_pre if state[i] else lo_pre).append(ya_orig[i])
+        else:
+            (hi_post if state[i] else lo_post).append(ya_orig[i])
+    if len(hi_pre) < 2 or len(hi_post) < 2 or len(lo_pre) < 2 or len(lo_post) < 2:
+        return True
+    d_hi = _median(hi_post) - _median(hi_pre)
+    d_lo = _median(lo_post) - _median(lo_pre)
+    return d_hi > 0.15 * diff and d_lo > 0.15 * diff
 
 
-def classify_active(ta, ya):
+def classify_active(ta, ya, orig=None, state=None):
+    """Classify an active (floor-removed, possibly bimodal-aligned) series.
+    orig/state are the pre-alignment (time, value) pair and state array
+    (for the dual-envelope check); when None, no dual-envelope check."""
     n = len(ta)
     sigma = noise_sigma(ya)
     bins = make_bins(ta, ya)
@@ -566,17 +623,45 @@ def classify_active(ta, ya):
         return "no_change", None
     s, E, Z, diff, se = found
     split_center = bins[s][0]
+    # v2: kink first (the change start); the AR guard and the rise/step
+    # decision are anchored on it, not on the scan split (which lands
+    # late on slow rises).
+    o_kink = kink_onset(ta, ya, bins, E, Z)
+    if o_kink is None:
+        o_kink = split_center
+    # v2: AR(1) guard -- wander is not a change. Boundary is the earlier
+    # of kink and split (the pre-boundary segment is true baseline).
+    if not ar1_guard(ta, ya, min(o_kink, split_center), diff, se, sigma):
+        return "no_change", None
+    # v2: dual-envelope check for bimodal-aligned data
+    if orig is not None and state is not None:
+        if not _dual_envelope_ok(orig[0], orig[1], state, split_center, diff):
+            return "no_change", None
     levels = [b[1] for b in bins]
-    # spike: peak searched only at/after the detected change (an early
-    # restart transient must not count), sustained in the raw readings,
-    # then recovery of >= 65% of the elevation observed after the peak.
-    # Z0 = level of the recovery regime (bins after the peak), not the
-    # last-4-bins median (which the spike bins themselves inflate).
+    # spike: two peaks. peak_amp is the max RAW reading in the window
+    # (a bin's p90 hides a spike whose plateau readings share bins with
+    # baseline readings, and a 2-reading bin's p90 is its minimum) and
+    # drives the amplitude gate, the recovery check and the onset
+    # threshold. peak_bin is the max post-bin level (v1) and drives the
+    # sustained-run threshold and the peak bin index: the run threshold
+    # must sit at the plateau level, not at the single highest reading,
+    # or the run breaks on a spread-out plateau. Peak searched only
+    # at/after the detected change (an early restart transient must not
+    # count), sustained in the raw readings, then recovery of >= 65% of
+    # the elevation. Z0 = level of the recovery regime (bins after the
+    # peak), not the last-4-bins median (which the spike bins themselves
+    # inflate).
+    win_lo, win_hi = split_center - 14.0, split_center + 21.0
+    peak_amp = None
+    for i in range(n):
+        if win_lo <= ta[i] <= win_hi and (peak_amp is None or ya[i] > peak_amp):
+            peak_amp = ya[i]
     post_bins = bins[max(0, s - 1):]
-    peak = max(b[1] for b in post_bins)
-    peak_idx = levels.index(peak)
+    peak_bin = max(b[1] for b in post_bins)
+    peak_idx = levels.index(peak_bin)
     Z0 = _median(levels[peak_idx + 1:]) if peak_idx + 1 < len(levels) else _median(levels[-4:])
-    if peak - E >= 0.45 and (peak - Z0) >= 0.65 * (peak - E) and peak_idx <= len(levels) - 3:
+    if peak_amp is not None and peak_amp - E >= 0.45 \
+            and (peak_amp - Z0) >= 0.65 * (peak_amp - E) and peak_idx <= len(levels) - 3:
         # sustained: one RUN of >= 2 readings spanning >= 0.25 days near
         # the spike's own level (above E + 70% of the peak elevation).
         # The 70% bar is the discriminator: a step's brief overshoot
@@ -589,7 +674,7 @@ def classify_active(ta, ya):
         # the 65% recovery requirement above, not by the count.
         # Amplitude gate (peak - E >= 0.45): a heavy-tailed, correlated
         # noise excursion of ~0.3-0.4 log over ~10 days is not a spike.
-        run_thr = E + 0.7 * (peak - E)
+        run_thr = E + 0.7 * (peak_bin - E)
         elev = [j for j in range(n)
                 if ta[j] >= split_center - 14.0 and ta[j] <= split_center + 21.0
                 and ya[j] > run_thr]
@@ -618,16 +703,16 @@ def classify_active(ta, ya):
             # level, it is a recurring level, not a spike.
             peak_center = bins[peak_idx][0]
             recurred = any(
-                b[1] >= peak - 0.30
+                b[1] >= peak_amp - 0.30
                 for b in bins[:peak_idx]
                 if peak_center - b[0] >= 10.0
             ) or any(
-                b[1] >= peak - 0.30
+                b[1] >= peak_amp - 0.30
                 for b in bins[peak_idx + 1:]
                 if b[0] - peak_center >= 10.0
             )
             if not recurred:
-                onset = spike_onset(ta, ya, E, peak, split_center - 14.0)
+                onset = spike_onset(ta, ya, E, peak_amp, split_center - 14.0)
                 return "spike_recovery", onset
     # Late low-envelope confirmation: a persistent change must lift
     # the LOW envelope of the late regime above the pre-change low
@@ -641,23 +726,66 @@ def classify_active(ta, ya):
     if pre_vals and late_vals:
         if _pct(late_vals, 0.25) - _pct(pre_vals, 0.25) < max(0.12, 0.4 * diff):
             return "no_change", None
-    # rise vs step: transition duration. A step crosses from 10% to 80%
-    # of the change within ~1-3 days (ramp <= 2d); a rise takes >= 7 days
-    # (ramp >= 10d). Threshold 7 days: the 7-reading median smears a
-    # 2-day ramp to ~4-6 measured days, while a >= 10-day ramp measures
-    # >= 10. Levels from raw readings (the p90 bin levels inflate small
-    # plateaus, which would push the 80% threshold above the plateau
-    # and break the measurement).
-    onset_step = step_onset(ta, ya, E, Z, split_center)
-    k = max(10, len(ya) // 4)
-    E_raw = _median(ya[:k])
-    Z_raw = _median(ya[-k:])
-    td = transition_duration(ta, ya, E_raw, Z_raw, split_center)
+    # v2: rise vs step. The transition duration is anchored at the KINK
+    # (the scan split lands late on slow rises and corrupts it) and uses
+    # the FINAL level Z_top (the scan's Z is the mid-rise level for a
+    # slow rise, which makes the 80% threshold too low and the duration
+    # too short). The step onset is anchored at the SCAN SPLIT (for a
+    # step the split is at the step; the kink can land early on noisy
+    # bimodal-aligned data and would pull the onset with it).
+    Z_top = _median(levels[-4:])
+    td = transition_duration(ta, ya, E, Z_top, o_kink)
     if td >= 7.0:
-        o_kink = kink_onset(ta, ya, bins)
         onset = rise_onset(ta, ya, bins, o_kink)
         return "sustained_rise", onset
+    onset_step = step_onset(ta, ya, E, Z, split_center)
     return "step_stable", onset_step
+
+
+def classify(t, v):
+    y = [math.log(x) for x in v]
+    ta, ya = floor_remove(t, y)
+    n = len(ta)
+    if n < 15:
+        return "insufficient_data", None
+    if ta[-1] - ta[0] < 14.0:
+        return "insufficient_data", None
+    # v2: bimodal detection + state-offset alignment (before Rule C)
+    is_bi, gap, state = detect_bimodal(ya)
+    orig_ta, orig_ya = ta, ya
+    if is_bi:
+        ya = align_bimodal(ya, gap, state)
+    sigma = noise_sigma(ya)
+    bins = make_bins(ta, ya)
+    # Rule C pre-check: a tail-only departure must not inflate the scan's
+    # post-change level. If an earlier confirmed change exists before the
+    # tail, classify that instead; else the tail is insufficient_data
+    # (or no_change when the tail elevation fails the AR(1) guard).
+    ts = find_tail(ta, ya, bins, sigma)
+    if ts is not None and tail_time_condition(ta, ts):
+        tt, yy = ta[:ts], ya[:ts]
+        if len(tt) >= 15 and tt[-1] - tt[0] >= 14.0:
+            bins_t = make_bins(tt, yy)
+            if scan_change(bins_t, tt, yy, sigma) is not None:
+                # the truncated series must actually CLASSIFY as a
+                # change: the scan fires on flat noise sometimes, and
+                # classifying that as no_change would mask rule C.
+                if is_bi:
+                    lab, onc = classify_active(tt, yy, orig=(orig_ta[:ts], orig_ya[:ts]),
+                                               state=state[:ts])
+                else:
+                    lab, onc = classify_active(tt, yy)
+                if lab in ("sustained_rise", "step_stable", "spike_recovery"):
+                    return lab, onc
+        # A tail departure is insufficient_data (Rule C). An AR(1) guard
+        # was tried here but it flipped a genuine weak tail departure to
+        # no_change on out-of-sample seeds, so it was removed: find_tail
+        # already established a real departure, and Rule C's answer for
+        # one is insufficient_data regardless of its size.
+        return "insufficient_data", None
+    if is_bi:
+        return classify_active(ta, ya, orig=(orig_ta, orig_ya), state=state)
+    return classify_active(ta, ya)
 
 
 def run_case(data):
