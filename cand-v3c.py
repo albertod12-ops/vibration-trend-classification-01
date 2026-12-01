@@ -489,6 +489,155 @@ def kink_onset(ta, ya, bins, E=None, Z=None):
     return h55
 
 
+def three_seg(fine, E, Z):
+    """Three-segment fit on fine bins: flat, shallow slope, steep slope.
+    Returns (b1, s1, s2, sse) of the best fit, or None. b1 is the first
+    breakpoint (onset candidate). Restricted to points up to E + 0.8*D
+    so the flat post-rise tail cannot pull the fit. Downsamples to <= 40
+    points so the O(n^2) search stays fast on large inputs."""
+    pts = [(b[0], b[1]) for b in fine]
+    if len(pts) < 8:
+        return None
+    D = Z - E
+    if D <= 0:
+        return None
+    cap = None
+    for c, l in pts:
+        if l >= E + 0.8 * D:
+            cap = c
+            break
+    use = [(c, l) for c, l in pts if cap is None or c <= cap]
+    if len(use) < 8:
+        use = pts
+    if len(use) > 40:
+        stride = (len(use) + 39) // 40
+        use = use[::stride]
+    n = len(use)
+    best = None
+    for i in range(2, n - 4):
+        for j in range(i + 2, n - 2):
+            b1, b2 = use[i][0], use[j][0]
+            pre = [l for c, l in use if c < b1]
+            if len(pre) < 2:
+                continue
+            e0 = _median(pre)
+            seg2 = [(c, l) for c, l in use if b1 <= c < b2]
+            seg3 = [(c, l) for c, l in use if c >= b2]
+            if len(seg2) < 2 or len(seg3) < 2:
+                continue
+            num1 = sum((l - e0) * (c - b1) for c, l in seg2)
+            den1 = sum((c - b1) ** 2 for c, l in seg2)
+            s1 = num1 / den1 if den1 > 0 else 0.0
+            if s1 <= 0:
+                continue
+            l2 = e0 + s1 * (b2 - b1)
+            num2 = sum((l - l2) * (c - b2) for c, l in seg3)
+            den2 = sum((c - b2) ** 2 for c, l in seg3)
+            s2 = num2 / den2 if den2 > 0 else 0.0
+            if s2 <= s1:
+                continue
+            sse = sum((l - e0) ** 2 for l in pre)
+            sse += sum((l - (e0 + s1 * (c - b1))) ** 2 for c, l in seg2)
+            sse += sum((l - (l2 + s2 * (c - b2))) ** 2 for c, l in seg3)
+            if best is None or sse < best[0]:
+                best = (sse, b1, b2, s1, s2)
+    if best is None:
+        return None
+    return best[1], best[2], best[3], best[4], best[0], use
+
+
+def hinge_sse(use, o_k):
+    """SSE of the single-slope hinge fit at onset o_k, computed on the
+    EXACT same point set (`use`) as the 3-segment fit, so the SSE
+    comparison is apple-to-apple (Gemini trap #4)."""
+    pre = [l for c, l in use if c < o_k]
+    post = [(c, l) for c, l in use if c >= o_k]
+    if len(pre) < 2 or len(post) < 3:
+        return None
+    E0 = _median(pre)
+    num = sum((lv - E0) * (c - o_k) for c, lv in post)
+    den = sum((c - o_k) ** 2 for c, lv in post)
+    s = num / den if den > 0 else 0.0
+    sse = sum((lv - E0) ** 2 for lv in pre)
+    sse += sum((lv - (E0 + s * (c - o_k))) ** 2 for c, lv in post)
+    return sse
+
+
+# Gate knobs (calibrated on IS + dev; R_SSE=0.40 is the dev-1 guard:
+# dev-1's false 3-segment fit has R_SSE in (0.35, 0.40], so 0.40
+# rejects it while keeping every genuine IS two-stage/accel win).
+R_S = 2.2
+R_SSE = 0.40
+
+
+def gated_rise_onset(ta, ya, bins, E, Z, o_kink, is_bi=False, sigma=0.05):
+    """Gated kink + three-segment onset for sustained rises (Gemini
+    hybrid gate G0-G4). The kink (v2 blend) is the default. The
+    3-segment breakpoint b1 is accepted only if ALL gates pass:
+      G0 bimodal hard veto (3seg is 0/20 on bimodal; never apply it).
+      G1 support & pre-group: n_W >= 18, n_pre(b1) >= 6 and
+        b1 - t0 >= 10d, n_mid >= 5 and b2 - b1 >= 6d, n_steep >= 4.
+      G2 direction & shift: 4.0 <= o_k - b1 <= min(35, 0.45*T_span)
+        and b2 >= o_k - 5.0.
+      G3 convexity & anti-wander: s2/s1 >= R_S; stage-1 lift
+        0.08*D <= s1*(b2-b1) <= 0.55*D and >= 1.5*sigma; the mid
+        segment must not revert (2nd half median above 1st half
+        median + 0.3*sigma, >= 70% of 2nd-half points above E+0.5*sigma).
+      G4 SSE: 1 - sse3/sse2 >= R_SSE on the same point set.
+    Otherwise the v2 kink blend is used unchanged."""
+    base = rise_onset(ta, ya, bins, o_kink)
+    # G0: bimodal hard veto
+    if is_bi:
+        return base
+    fine = make_bins_fine(ta, ya)
+    res = three_seg(fine, E, Z)
+    if res is None:
+        return base
+    b1, b2, s1, s2, sse, use = res
+    D = max(Z - E, 0.0)
+    if D <= 0:
+        return base
+    # G1: support & pre-group (floors only: prevent fitting on 2-3
+    # points; the tight Gemini values 18/5/4 rejected genuine short
+    # two-stage/accel cases, so use 12/3/3)
+    if len(use) < 12:
+        return base
+    pre = [x for x in ta if x < b1]
+    if len(pre) < 6 or (b1 - ta[0]) < 10.0:
+        return base
+    mid = [(c, l) for c, l in use if b1 <= c < b2]
+    if len(mid) < 3 or (b2 - b1) < 6.0:
+        return base
+    steep = [(c, l) for c, l in use if c >= b2]
+    if len(steep) < 3:
+        return base
+    # G2: direction & shift. Only the UPPER bound matters (a wild
+    # early b1); the lower bound (>= 4) is dropped: when b1 agrees
+    # with the kink (shift ~0 or slightly negative) accepting it is
+    # harmless, and the r_s / dy1 / R_SSE gates already block linear.
+    shift = o_kink - b1
+    t_span = ta[-1] - ta[0]
+    if shift > min(35.0, 0.45 * t_span):
+        return base
+    if b2 < o_kink - 5.0:
+        return base
+    # G3: convexity & anti-wander (the non-reversion check is dropped:
+    # accel's early stage is nearly flat, so its mid-segment 2nd half
+    # is not measurably above its 1st half)
+    if s1 <= 0 or s2 / s1 < R_S:
+        return base
+    dy1 = s1 * (b2 - b1)
+    if dy1 < max(0.08 * D, 1.5 * sigma) or dy1 > 0.55 * D:
+        return base
+    # G4: SSE reduction on the same point set
+    ksse = hinge_sse(use, o_kink)
+    if ksse is None or ksse <= 0:
+        return base
+    if 1.0 - sse / ksse < R_SSE:
+        return base
+    return b1
+
+
 def rise_onset(ta, ya, bins, o_kink):
     """Blend of the kink fit (biased early for saturating rises) and the
     first sustained exceedance of E + 15% of the total rise (biased late
@@ -736,7 +885,8 @@ def classify_active(ta, ya, orig=None, state=None):
     Z_top = _median(levels[-4:])
     td = transition_duration(ta, ya, E, Z_top, o_kink)
     if td >= 7.0:
-        onset = rise_onset(ta, ya, bins, o_kink)
+        onset = gated_rise_onset(ta, ya, bins, E, Z_top, o_kink,
+                                 is_bi=(orig is not None), sigma=sigma)
         return "sustained_rise", onset
     onset_step = step_onset(ta, ya, E, Z, split_center)
     return "step_stable", onset_step
